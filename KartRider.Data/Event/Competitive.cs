@@ -408,8 +408,12 @@ namespace KartRider
         /// <returns>时间成绩得分</returns>
         private uint CalculateTimeScore(uint standardTime, uint actualTime)
         {
-            long deviation = (long)actualTime - standardTime;
-            return (uint)Math.Max(0, 10000 - deviation * (deviation < 0 ? 0.5 : 0.2));
+            // 客户端按 10 ms 桶计算时间差，实际时间和标准时间分别向下取整。
+            long standardTicks = standardTime / 10;
+            long actualTicks = actualTime / 10;
+            long deviation = actualTicks - standardTicks;
+            long penalty = deviation < 0 ? deviation * 5 : deviation * 2;
+            return (uint)Math.Max(0, 10000 - penalty);
         }
     }
 
