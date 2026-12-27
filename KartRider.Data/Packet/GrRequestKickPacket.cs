@@ -76,17 +76,22 @@ namespace KartRider.Packet
                     Log.Info($"[Kick] 通知被踢玩家 {p.Nickname} 失败：{ex.Message}");
                 }
 
-                // 无论服务端是否找到了槽位，都要给房主回包并广播，否则双方都会"卡住"
                 using (OutPacket outPacket = new OutPacket("GrKickBroadcastPacket"))
                 {
                     outPacket.WriteString(p.Nickname);
                     BroadCast(roomId, outPacket);
                 }
-                using (OutPacket outPacket = new OutPacket("GrReplyKickPacket"))
-                {
-                    outPacket.WriteByte(0);
-                    Parent.Client.Send(outPacket);
-                }
+            }
+            // 目标已离房时也按移除已完成应答，不广播不存在的成员。
+            using (OutPacket reply = new OutPacket("GrReplyKickPacket"))
+            {
+                reply.WriteByte(0);
+                Parent.Client.Send(reply);
+            }
+            if (p == null && room != null && ID >= 0 && ID < 16)
+            {
+                Log.Debug($"[Kick] 目标已不在房间，刷新槽位 room={roomId} id={ID}");
+                GrSlotDataPacket(roomId);
             }
             return true;
         }

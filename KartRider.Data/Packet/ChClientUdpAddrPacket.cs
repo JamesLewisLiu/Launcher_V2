@@ -28,6 +28,7 @@ namespace KartRider.Packet
         protected override bool Handle(SessionGroup session, InPacket inPacket)
         {
             var ClientUdpAddr = inPacket.ReadEndPoint();
+            session.ReportedUdpPort = ClientUdpAddr.Port;
             var udpConfig = ProfileService.GetProfileConfig(session.Client.Nickname);
             udpConfig.Rider.UdpPort = (ushort)ClientUdpAddr.Port;
             ProfileService.Save(session.Client.Nickname, udpConfig);

@@ -52,8 +52,26 @@ namespace KartRider.Packet
                     SendMiniSession(Parent, room);
             }
             GrSessionDataPacket(Parent, Parent.Client.Nickname);
-            //Thread.Sleep(10);
             GrSlotDataPacket(roomId);
+            // 槽位建立以后，只向进入者补发已在房内的真人装备，不重复广播给老玩家。
+            if (room != null && !room.Started)
+            {
+                Player[] others;
+                lock (room.Sync)
+                {
+                    if (!room.TryFindPlayer(Parent.UserNo, out _, out _, Parent)) return true;
+                    others = room._slots.OfType<Player>().Where(p => p.UserNo != 0 && p.UserNo != Parent.UserNo).ToArray();
+                }
+                foreach (var other in others)
+                {
+                    if (room.Started || RoomManager.GetRoom(roomId) != room || RoomManager.TryGetRoomId(Parent.UserNo) != roomId) break;
+                    if (!ReferenceEquals(RoomManager.GetPlayer(roomId, other.UserNo), other)) continue;
+                    using var equipment = new OutPacket("GrSlotItemOnPacket");
+                    equipment.WriteInt(other.ID);
+                    GameSupport.GetRider(other.Nickname, equipment);
+                    Parent.Client.Send(equipment);
+                }
+            }
 
             // 回到房间：如果上一局有未播报的计分结果，这时才发（不在结算界面发）
             RoomScore.OnRoomEntered(roomId, Parent.UserNo);

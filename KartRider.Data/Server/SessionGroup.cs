@@ -15,6 +15,7 @@ namespace KartRider
 
         public int TimeAttackStartTicks = 0;
         public uint UserNo { get; private set; }
+        internal volatile int ReportedUdpPort; // 仅本次登录，0 表示未知
 
         internal bool BindUserNo(uint userNo)
         {

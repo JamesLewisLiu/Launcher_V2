@@ -134,23 +134,7 @@ public static class MultyPlayer
             return;
         }
 
-        room.Ready.Clear();
-        foreach (var player in room._slots)
-        {
-            if (player is Player p && !string.IsNullOrEmpty(p.Nickname))
-            {
-                room.Ready[p.UserNo] = false;
-            }
-        }
-        foreach (var player in room.ObIDs)
-        {
-            if (player is Player p && !string.IsNullOrEmpty(p.Nickname))
-            {
-                room.Ready[p.UserNo] = false;
-            }
-        }
-
-        // 全员「准备」已在校验里通过；接下来等各客户端在开赛包后发回任意包（TCP/UDP）即可开局。
+        // 首个 state=0 到来时，只启动定时器；保留下发开赛包后已收到的活动记录。
         Log.Info($"[Start] 房间 {roomId} 全员已准备，进入开局等待");
         Set_startTrigger(Parent, room);
     }
@@ -237,11 +221,8 @@ public static class MultyPlayer
     }
 
     /// <summary>
-    /// 开局调度：从「发出 GrCommandStartPacket」那一刻开始计时。
-    ///
-    /// 判定（只统计 UDP 心跳）：每人累计 2 次 PqUdpEcho 即通过。
-    ///   · 满 4000ms 且全员通过  → 立刻下发 state=1
-    ///   · 到 15000ms 仍未通过  → 把不通过的玩家按掉线移出房间，剩下的人开局
+    /// 首次 state=0 启动调度。逐人检查加载和主端口收包；辅助端口仅作诊断。
+    /// 缺少 UDP 不踢人，15 秒只处理本局一直没有活动的玩家。
     /// </summary>
     static void Set_startTrigger(SessionGroup Parent, GameRoom room)
     {
@@ -252,14 +233,13 @@ public static class MultyPlayer
         // 缓冲从「客户端就绪（state=0）」这一刻起算：地图加载再久也保证有完整前置等待
         long startTicks = fallback;
 
-        // 通过判定：开赛包之后收到过任意一个包就通过（TCP 或 UDP 都算，由 MarkPlayerPacket 统一置位）。
-        // 实测官服每局都有 GameControlPacket(state=0) 这一个 TCP 包，UDP 也会有若干；
-        // 但把门槛设成「UDP 两次」会让开局经常被拖到 10~15 秒（39312 P2P 端口几乎没流量）。
-        bool IsReady(uint userNo, out string why)
+        const int UdpFallbackMs = 8000; // 超时后带诊断结果降级，不强制玩家直连或中转
+        long generation = room.StartPacketTicks;
+        int checking = 0;
+        string Describe(Player p)
         {
-            bool seen = room.Ready.TryGetValue(userNo, out bool v) && v;
-            why = seen ? "OK" : "无包";
-            return seen;
+            room.StartProbes.TryGetValue(p.UserNo, out var probe);
+            return $"{p.Nickname}(加载={room.StartControlTemplate.ContainsKey(p.UserNo)},UDP={probe?.Udp ?? 0},P2P端口={probe?.Auxiliary ?? 0},GameSlot={probe?.Slots ?? 0})";
         }
 
         var timer = new System.Timers.Timer();
@@ -283,9 +263,11 @@ public static class MultyPlayer
 
         timer.Elapsed += (s, e) =>
         {
+            if (Interlocked.Exchange(ref checking, 1) != 0) return;
             try
             {
-                if (RoomManager.GetRoom(room.RoomId) != room)
+                if (RoomManager.GetRoom(room.RoomId) != room || !room.ReadinessCollect ||
+                    !room.Started || room.StartPacketTicks != generation || room.StartTicks != 0)
                 {
                     timer.Stop();
                     timer.Dispose();
@@ -309,12 +291,14 @@ public static class MultyPlayer
                     return;
                 }
 
-                bool allReady = racers.All(player => IsReady(player.UserNo, out _));
-
-                // ① 缓冲到点，且全员 TCP/UDP 至少有一个包
-                if (elapsed >= GraceMs && allReady)
+                bool loaded = racers.All(p => room.StartControlTemplate.ContainsKey(p.UserNo));
+                bool udp = racers.All(p => room.StartProbes.TryGetValue(p.UserNo, out var probe) && probe.Udp > 0);
+                bool sent = room.RelayRoutes.All(r => !racers.Contains(r.Key.Receiver) || r.Value == 2);
+                // 直连局可以没有任何 GameSlot 上行，不要求中转首包。
+                if (elapsed >= GraceMs && loaded && (udp || elapsed >= UdpFallbackMs))
                 {
-                    Finish($"{GraceMs / 1000} 秒到点，{racers.Count} 人 TCP/UDP 全部通过");
+                    Log.Info($"[StartNet] 房间 {room.RoomId} " + string.Join(" ", racers.Select(Describe)));
+                    Finish(udp ? $"全员加载完成，主 UDP 已就绪，路线={room.RelayRoutes.Count} 首包待发={!sent}" : "主 UDP 等待超时降级");
                     return;
                 }
 
@@ -341,13 +325,7 @@ public static class MultyPlayer
                 if (elapsed - lastLog >= 1000)
                 {
                     lastLog = elapsed;
-                    var parts = new List<string>();
-                    foreach (Player player in racers)
-                    {
-                        IsReady(player.UserNo, out string w);
-                        parts.Add(player.Nickname + "(" + w + ")");
-                    }
-                    Log.Info($"[Start] 房间 {room.RoomId} 等待开局 {elapsed}ms  " + string.Join(" ", parts));
+                    Log.Info($"[StartNet] 房间 {room.RoomId} 等待开局 {elapsed}ms " + string.Join(" ", racers.Select(Describe)));
                 }
             }
             catch (Exception ex)
@@ -355,13 +333,14 @@ public static class MultyPlayer
                 Log.Warn("[Start] 开局调度异常，直接开局", ex);
                 Finish("异常兜底");
             }
+            finally { Volatile.Write(ref checking, 0); }
         };
 
         timer.Start();
     }
 
     /// <summary>
-    /// 开局兜底：把「TCP 没动静 / UDP 心跳不足 3 次」的玩家按掉线移出房间，并处理房主转移。
+    /// 开局兜底：仅移出本局等待期没有 TCP 或 UDP 活动的玩家，并处理房主转移。
     /// 返回被移出的人数。
     /// </summary>
     static int KickStartFailed(GameRoom room)
@@ -388,7 +367,7 @@ public static class MultyPlayer
                 continue;
             }
 
-            Log.Warn($"[Start] 房间 {room.RoomId} 玩家 {nick} 开局检测未通过（15 秒内 TCP/UDP 都没有包），移出房间并断开");
+            Log.Warn($"[Start] 房间 {room.RoomId} 玩家 {nick} 整个等待期无 TCP/UDP 活动，移出房间并断开");
             try
             {
                 RoomManager.RemovePlayer(room.RoomId, (byte)slotId, p.UserNo, p.Session);
@@ -1501,6 +1480,7 @@ public static class MultyPlayer
                     if (changed) GrSlotDataPacket(roomId);
                     favoriteTrack = room.track;
                 }
+                room.SettleTriggered = false; // 上局结算标记不能拦截本局加载阶段的转发
                 room.Started = true;
                 // 开局后不再允许凭邀请进入；若中途退回等待房间，也必须重新邀请。
                 RoomInvitationStore.RevokeRoom(room.RoomId, room);
@@ -1566,7 +1546,17 @@ public static class MultyPlayer
             room.StartPacketTicks = Environment.TickCount64;
             room.StartControlTemplate.Clear();   // 上一局的 state=0 模板不要带到这局
 
-            // 重置 UDP 心跳计数：从现在起每个 UDP 包算一次
+            // 必须先建好本局记录，再向第一名玩家发送开赛包。
+            room.ReadinessCollect = false;
+            room.Ready.Clear();
+            room.StartProbes.Clear();
+            foreach (var racer in room._slots.OfType<Player>().Where(p => p.UserNo != 0))
+            {
+                room.Ready[racer.UserNo] = false;
+                room.StartProbes[racer.UserNo] = new GameRoom.StartProbe();
+            }
+            foreach (var observer in room.ObIDs.OfType<Player>().Where(p => p.UserNo != 0))
+                room.StartProbes[observer.UserNo] = new GameRoom.StartProbe();
             room.Heartbeat.Clear();
             foreach (RoomMember hbMember in room._slots)
             {

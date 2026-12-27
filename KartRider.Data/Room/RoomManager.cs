@@ -53,7 +53,7 @@ public static class RoomManager
     }
 
     /// <summary>
-    /// 开局等待期：任意客户端包都视为“客户端已进入加载/存活”，用于替代不可靠的 UDP 同步信号。
+    /// 开局等待期内记录 TCP 或 UDP 活动，仅用于超时存活判断，不能证明已加载。
     /// </summary>
     public static void MarkPlayerPacket(uint userNo)
     {
@@ -278,30 +278,6 @@ public static class RoomManager
     {
         var room = GetRoom(roomId);
 
-        // 团队模式（含夺旗赛/死斗）与挑战者模式：未指定队伍时按模式规则分配
-        if (team == 0 && room != null)
-        {
-            if (GameModes.IsTeamGameType(room.GameType) || GameModes.IsChallenger(room.GameType))
-            {
-                team = GameModes.DefaultTeam(room.GameType, room.GetPlayerCount(1), room.GetPlayerCount(2));
-            }
-            else if (GameModes.IsTeamSpeed(room.GameType) || GameModes.IsTeamItem(room.GameType))
-            {
-                // 组队房间：未指定队伍时自动平衡（红蓝人数差不超过 1）
-                int t1 = room.GetPlayerCount(1);
-                int t2 = room.GetPlayerCount(2);
-                team = t2 <= t1 ? (byte)2 : (byte)1;
-            }
-        }
-
-        // 挑战赛（模式 17）：官服抓包显示真人坐在 0~3 号格（槽位包末尾 8 个 int 是每格成员 ID），
-        // 每个玩家块里的队伍字节恒为 2；4~7 号格是客户端按所选战队渲染的对面 AI。
-        // 所以不管客户端/建房流程传的是什么队伍，一律按 2 队入座（TryAddPlayer 的 team==2 分支 = 0~3 号格）。
-        if (room != null && GameModes.IsChallenger(room.GameType))
-        {
-            team = 2;
-        }
-
         if (room == null || client?.UserNo is null or 0)
             return 255;
 
@@ -333,8 +309,24 @@ public static class RoomManager
             Profile.FileName.Load(nickname);
         }
 
-        // 存储原始昵称
-        byte added = room.TryAddPlayer(nickname, team, playerType, client);
+        byte added;
+        lock (room.Sync)
+        {
+            if (GameModes.IsChallenger(room.GameType))
+            {
+                team = 2;
+            }
+            else if (team == 0 && !room.DuoTeam && (GameModes.IsTeamGameType(room.GameType)
+                || GameModes.IsTeamSpeed(room.GameType) || GameModes.IsTeamItem(room.GameType)))
+            {
+                // 队伍人数与实际空位可能不一致，只有一侧有空位时优先按槽位分配。
+                bool free1 = room.HasFreeTeamSlot(1);
+                bool free2 = room.HasFreeTeamSlot(2);
+                team = free1 != free2 ? (free1 ? (byte)1 : (byte)2)
+                    : room.GetPlayerCount(2) <= room.GetPlayerCount(1) ? (byte)2 : (byte)1;
+            }
+            added = room.TryAddPlayer(nickname, team, playerType, client);
+        }
         if (added != 255)
         {
             // 入座结果（排座位/AI 相关排查用）
@@ -773,73 +765,25 @@ public static class RoomManager
     {
         if (!_rooms.TryGetValue(roomId, out var room))
             return false;
-        if (team == 2)
+        lock (room.Sync)
         {
-            for (int i = 0; i < 4; i++)
+            if (slotId >= room._slots.Length || team is not (1 or 2)) return false;
+            var member = room._slots[slotId];
+            if (member is not Player && member is not Ai) return false;
+            int start = team == 2 ? 0 : 4;
+            if (slotId >= start && slotId < start + 4)
             {
-                if (room.ChangeSlotId(slotId, (byte)i))
-                {
-                    var member = TryGetSlotDetail(roomId, (byte)i);
-                    if (member is Player player)
-                    {
-                        player.SlotId = (byte)i;
-                        player.Team = team;
-                        return true;
-                    }
-                    else if (member is Ai ai)
-                    {
-                        ai.SlotId = (byte)i;
-                        ai.Team = team;
-                        return true;
-                    }
-                }
+                SetTeam(member, team);
+                return true;
             }
-            var member1 = TryGetSlotDetail(roomId, slotId);
-            if (member1 is Player player1)
+            for (int i = start; i < start + 4; i++)
             {
-                player1.Team = team;
-                return false;
+                if (!room.ChangeSlotId(slotId, (byte)i)) continue;
+                SetTeam(member, team);
+                return true;
             }
-            else if (member1 is Ai ai1)
-            {
-                ai1.Team = team;
-                return false;
-            }
+            return false;
         }
-        else if (team == 1)
-        {
-            for (int i = 4; i < 8; i++)
-            {
-                if (room.ChangeSlotId(slotId, (byte)i))
-                {
-                    var member = TryGetSlotDetail(roomId, (byte)i);
-                    if (member is Player player)
-                    {
-                        player.SlotId = (byte)i;
-                        player.Team = team;
-                        return true;
-                    }
-                    else if (member is Ai ai)
-                    {
-                        ai.SlotId = (byte)i;
-                        ai.Team = team;
-                        return true;
-                    }
-                }
-            }
-            var member1 = TryGetSlotDetail(roomId, slotId);
-            if (member1 is Player player1)
-            {
-                player1.Team = team;
-                return false;
-            }
-            else if (member1 is Ai ai1)
-            {
-                ai1.Team = team;
-                return false;
-            }
-        }
-        return false;
     }
 
     public static GameRoom GetRoom(int roomId) =>

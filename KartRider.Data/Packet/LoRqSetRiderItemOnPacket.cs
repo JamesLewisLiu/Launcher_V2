@@ -93,7 +93,8 @@ namespace KartRider.Packet
                     {
                         outPacket.WriteInt(player.ID);
                         GameSupport.GetRider(session.Client.Nickname, outPacket);
-                        MultyPlayer.BroadCast(roomId, outPacket, session.Client.Nickname);
+                        // 进房装备上报后，本人也需要收到服务器确认的槽位装备。
+                        MultyPlayer.BroadCast(roomId, outPacket);
                     }
                 }
             }

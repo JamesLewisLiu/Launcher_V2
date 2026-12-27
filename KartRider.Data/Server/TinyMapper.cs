@@ -274,7 +274,8 @@ namespace KartRider
 
             try
             {
-                var socket = new UdpClient(remoteEp.AddressFamily);
+                // PumpReplies 先于首次发送启动，不能依赖 SendAsync 隐式绑定端口。
+                var socket = new UdpClient(0, remoteEp.AddressFamily);
                 try
                 {
                     socket.Client.ReceiveBufferSize = 256 * 1024;

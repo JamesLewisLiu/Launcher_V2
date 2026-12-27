@@ -40,21 +40,20 @@ namespace KartRider
         ///
         /// 原因：<c>BuiltInPacketHandler.HandlePacket</c> 只接受 <c>ServerType == typeof(ClientSession)</c>
         /// 且 <c>ClientInfo is SessionGroup</c>，走 UDP 到达时两个条件都不满足，包会被**整个静默丢弃**。
-        /// 官方的结算后续（`PcGameRequestRelay` → `GrSlotItemOnPacket` → `GrFinalRequestPacket`、
+        /// 官方的结算后续（`GrSlotItemOnPacket` → `GrFinalRequestPacket`、
         /// 以及下一局的 `GrRequestStartPacket`）都属于这一类；客户端一旦改走 UDP，服务端就再也看不见，
         /// 表现就是「结算后一个包都不回 → 9.6 秒后自己断开」。
         /// 这里只放行结算/续局相关的包，避免 GameSlot/GameControl 这类高频包被双通道重复处理。
         /// </summary>
         private static readonly System.Collections.Generic.HashSet<PacketName> UdpBuiltInForward = new()
         {
-            PacketName.PcGameRequestRelay,
             PacketName.LoRqSetRiderItemOnPacket,
             PacketName.GrFinalRequestPacket,
             PacketName.GrRequestStartPacket,
             PacketName.GrFirstRequestPacket,
         };
 
-        private byte[] _sendScratch = new byte[2048];
+        [ThreadStatic] private static byte[] _sendScratch;
         private static long _ivCounter = Environment.TickCount64;
 
         private sealed class UdpPeer
@@ -262,6 +261,26 @@ namespace KartRider
 
                 // 开局等待期：每个 UDP 包都算一次「在线确认」（客户端加载期约 1~6 秒一个 echo）
                 RoomManager.MarkPlayerHeartbeat(accountID);
+                var loading = RoomManager.GetRoom(RoomManager.TryGetRoomId(accountID));
+                if (loading?.Started == true && loading.StartProbes.TryGetValue(accountID, out var probe) &&
+                    ((packetValue == PacketName.PqUdpTimeSync && p.Available >= 4) ||
+                     (packetValue == PacketName.PqUdpEcho && p.Available >= 8) ||
+                     (packetValue == PacketName.GameSlotPacket && p.Available >= 4)))
+                {
+                    if (_serverName == "P2P") System.Threading.Interlocked.Increment(ref probe.Auxiliary);
+                    else
+                    {
+                        var previous = probe.MainEndpoint;
+                        if (previous == null || !previous.Item1.Equals(clientEP) || previous.Item2 != hash)
+                            probe.MainEndpoint = Tuple.Create(clientEP, hash);
+                        if (loading.ReadinessCollect)
+                        {
+                            System.Threading.Interlocked.Increment(ref probe.Udp);
+                            if (packetValue == PacketName.GameSlotPacket)
+                                System.Threading.Interlocked.Increment(ref probe.Slots);
+                        }
+                    }
+                }
             }
 
             if (PacketDispatcher.Dispatch(typeof(UdpServer), packetValue, p, receiveBuffer, clientEP, this))
@@ -336,26 +355,32 @@ namespace KartRider
                 {
                     int roomId = RoomManager.TryGetRoomId(accountID);
                     var room = RoomManager.GetRoom(roomId);
+                    if (room == null || !room.Started || room.SettleTriggered || session == null) break;
+                    Player sender = RoomManager.GetPlayer(roomId, accountID);
+                    if (sender == null || !ReferenceEquals(sender.Session, session)) break;
                     byte[] data = p.ReadBytes(p.Available);
-                    if (room != null)
+                    // 只在正式起步后、遍历接收者之前校验一次，避免误伤倒计时和同包多目标转发。
+                    uint start = room.StartTicks;
+                    uint now = MultyPlayer.ConvertTick();
+                    if (start != 0 && unchecked((int)(now - start)) >= 0 &&
+                        room.StartProbes.TryGetValue(accountID, out var senderProbe))
                     {
-                        // tick 位于转发包偏移 32 处（acc 4 + hash 4 + name 4 + 后续数据前 20 字节）
-                        uint tick = data.Length >= 24 ? BitConverter.ToUInt32(data, 20) : 0;
-                        foreach (RoomMember member in room._slots)
-                        {
-                            if (member is Player player && player.UserNo != accountID)
-                            {
-                                RelayTo(player, member, data, packetValue, hash, p2p, tick);
-                            }
-                        }
-                        foreach (RoomMember member in room.ObIDs)
-                        {
-                            if (member is Player player)
-                            {
-                                RelayTo(player, member, data, packetValue, hash, p2p, tick);
-                            }
-                        }
+                        bool pass = senderProbe.QuadClock.Accept(data, (uint)PacketName.GameKartQuadPacket, now, out var detail);
+                        if (detail != null) Log.Info($"[UdpTick] room={roomId} source={sender.ID} {detail}");
+                        if (!pass) break;
                     }
+                    void Forward(RoomMember member)
+                    {
+                        if (member is not Player receiver || receiver.UserNo == accountID || receiver.Session == null ||
+                            !ReferenceEquals(receiver.Session, ClientManager.GetParent(receiver.UserNo))) return;
+                        var key = (sender, receiver);
+                        bool forced = room.RelayRoutes.TryGetValue(key, out byte state);
+                        if (RelayTo(receiver.UserNo, data, packetValue, hash, p2p, forced) && forced && state == 1 &&
+                            room.RelayRoutes.TryUpdate(key, 2, 1))
+                            Log.Info($"[Relay] 首次 UDP 发出 room={roomId} source={sender.ID} receiver={receiver.ID}");
+                    }
+                    foreach (RoomMember member in room._slots) Forward(member);
+                    foreach (RoomMember member in room.ObIDs) Forward(member);
                     break;
                 }
                 case PacketName.RoomSlotPacket:
@@ -369,19 +394,8 @@ namespace KartRider
                             if (member == accountID)
                                 continue;
 
-                            var target = GetUdp(member);
-                            if (p2p && target.Item3)
-                                continue;
-                            if (target.Item1 == null)
-                                continue;
-
-                            uint pHash = target.Item2 == 0 ? hash : target.Item2;
-                            using OutPacket outPacket = new OutPacket();
-                            outPacket.WriteUInt(member);
-                            outPacket.WriteUInt(pHash);
-                            outPacket.WriteUInt((uint)packetValue);
-                            outPacket.WriteBytes(data);
-                            BeginSend(outPacket, target.Item1);
+                            // MyRoom 不继承比赛中的定向路线。
+                            RelayTo(member, data, packetValue, hash, p2p);
                         }
                     }
                     break;
@@ -392,39 +406,19 @@ namespace KartRider
             }
         }
 
-        private void RelayTo(Player player, RoomMember member, byte[] data, PacketName packetValue, uint senderHash, bool senderP2P, uint tick)
+        // MyRoom 和比赛共用端点选择与封包；只有比赛的显式请求能覆盖双端直连。
+        private bool RelayTo(uint targetUserNo, byte[] data, PacketName packetValue, uint senderHash,
+            bool senderP2P, bool forced = false)
         {
-            var target = GetUdp(player.UserNo);
-            if (target.Item1 == null)
-            {
-                return;
-            }
-            if (senderP2P && target.Item3)
-            {
-                return; // 双方都直连时服务端不再重复中继
-            }
-
-            uint pHash = target.Item2 == 0 ? senderHash : target.Item2;
+            var target = GetUdp(targetUserNo);
+            if (target.Item1 == null || (!forced && senderP2P && target.Item3)) return false;
+            uint targetHash = target.Item2 == 0 ? senderHash : target.Item2;
             using OutPacket outPacket = new OutPacket();
-            outPacket.WriteUInt(player.UserNo);
-            outPacket.WriteUInt(pHash);
+            outPacket.WriteUInt(targetUserNo);
+            outPacket.WriteUInt(targetHash);
             outPacket.WriteUInt((uint)packetValue);
             outPacket.WriteBytes(data);
-
-            if (packetValue == PacketName.GameKartQuadPacket || packetValue == PacketName.GameKartPacket)
-            {
-                if (tick != 0 && tick < player.LastPacketReceived && tick > MultyPlayer.ConvertTick())
-                {
-                    Log.Debug($"[{player.Nickname}] 丢包率过高，丢弃数据包");
-                    return;
-                }
-                if (tick != 0)
-                {
-                    player.LastPacketReceived = tick;
-                }
-            }
-
-            BeginSend(outPacket, target.Item1);
+            return BeginSend(outPacket, target.Item1);
         }
 
         private UdpPeer GetOrCreatePeer(uint userNo, string nickname, IPEndPoint clientEP, uint hash)
@@ -485,6 +479,7 @@ namespace KartRider
             try
             {
                 int total = buffer.Length + HeaderSize;
+                _sendScratch ??= new byte[2048];
                 if (_sendScratch.Length < total)
                 {
                     _sendScratch = new byte[Math.Max(total, _sendScratch.Length * 2)];

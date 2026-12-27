@@ -346,7 +346,21 @@ public class GameRoom
     public float redGauge { get; set; } = 0;
     public float blueGauge { get; set; } = 0;
     public bool Lock { get; set; } = false;
-    public bool Started { get; set; } = false;
+    // 本局 TCP 请求建立的有向路线。1=待发，2=首包已提交。
+    internal readonly ConcurrentDictionary<(Player Source, Player Receiver), byte> RelayRoutes = new();
+    private volatile bool _started;
+    public bool Started
+    {
+        get => _started;
+        set
+        {
+            lock (Sync)
+            {
+                if (_started != value) RelayRoutes.Clear();
+                _started = value;
+            }
+        }
+    }
     public int StartedPlayerCount { get; set; } = 0; // 游戏开始时的真实玩家数（不包含AI），用于失效赛道判定
     public string LockPwd { get; set; } = "";
     public SlotIdSet CloseSlotIds { get; set; } = new SlotIdSet();
@@ -354,10 +368,19 @@ public class GameRoom
     public ConcurrentDictionary<int, int> Ranking { get; set; } = new();
     public ConcurrentDictionary<uint, bool> Ready { get; set; } = new();
 
-    /// <summary>发出 GrCommandStartPacket 的时刻（Environment.TickCount64），4 秒缓冲从这里开始算。</summary>
+    /// <summary>发出 GrCommandStartPacket 的时刻，用于区分本局与过期定时器。</summary>
     public long StartPacketTicks;
 
-    /// <summary>开局等待期：每个玩家的 UDP 心跳次数（只统计 UDP，收到 2 次即通过）。</summary>
+    // 每局重建。主端口同步与辅助端口探测分开，后者不能证明玩家直连成功。
+    internal sealed class StartProbe
+    {
+        internal int Udp, Auxiliary, Slots;
+        internal readonly KartPositionClock QuadClock = new();
+        internal volatile Tuple<System.Net.IPEndPoint, uint> MainEndpoint;
+    }
+    internal readonly ConcurrentDictionary<uint, StartProbe> StartProbes = new();
+
+    /// <summary>等待期 UDP 活动统计，不作为单独的开赛门槛。</summary>
     public ConcurrentDictionary<uint, int> Heartbeat { get; set; } = new();
 
     /// <summary>
@@ -883,6 +906,9 @@ public class GameRoom
             return false;
         }
 
+        foreach (var route in RelayRoutes.Keys)
+            if (route.Source == player || route.Receiver == player) RelayRoutes.TryRemove(route, out _);
+
         if (player.ID == RoomMaster)
         {
             // 房主离开：将房主转移给其他仍在房间的玩家（跳过离开者自身，
@@ -1056,13 +1082,32 @@ public class GameRoom
         }
     }
 
+    // 检查普通组队房间的一侧是否还有可入座槽位。
+    public bool HasFreeTeamSlot(byte team)
+    {
+        if (team == 2)
+        {
+            return _slots.Take(4).Any(member => member == null);
+        }
+        if (team == 1)
+        {
+            return _slots.Skip(4).Take(4).Any(member => member == null);
+        }
+        return false;
+    }
+
     public bool ChangeSlotId(byte slotId, byte newSlotId)
     {
-        if (_slots[newSlotId] != null)
+        if (slotId >= _slots.Length || newSlotId >= _slots.Length ||
+            slotId == newSlotId || _slots[slotId] == null || _slots[newSlotId] != null)
+        {
             return false;
+        }
 
-        _slots[newSlotId] = _slots[slotId];
+        RoomMember member = _slots[slotId];
+        _slots[newSlotId] = member;
         _slots[slotId] = null;
+        member.SlotId = newSlotId;
         return true;
     }
 
