@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
-using System.Text;
 using KartLibrary.File.Lpk;
 using KartRider.Logging;
 
@@ -19,10 +18,6 @@ internal static class RhoPacker
     {
         if (args == null || args.Length == 0)
             return;
-
-        // 仅拖放工具使用 UTF-8，避免 Windows OEM 代码页把韩文等输出为问号。
-        try { Console.OutputEncoding = new UTF8Encoding(false); }
-        catch (IOException ex) { Log.Info("无法切换 UTF-8 输出：" + ex.Message); }
 
         int success = 0;
         int failed = 0;

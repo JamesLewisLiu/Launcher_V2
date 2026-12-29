@@ -53,13 +53,18 @@ namespace KartRider
             // 分配控制台
             AllocConsole();
 
-            // 保存原始输出流
+            bool isUpdatedRestart = args.Length > 0 && string.Equals(args[0], "/updated", StringComparison.OrdinalIgnoreCase);
+            bool isDeferredRestart = args.Length > 0 && string.Equals(args[0], "/update-deferred", StringComparison.OrdinalIgnoreCase);
+            bool packMode = args.Length > 0 && !isUpdatedRestart && !isDeferredRestart;
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            // 必须在缓存 Console.Out 之前设置代码页，否则缓存仍按旧编码写入。
+            if (packMode)
+            {
+                try { Console.OutputEncoding = new UTF8Encoding(false); }
+                catch (System.IO.IOException) { /* 保持控制台的原始编码 */ }
+                targetEncoding = Console.OutputEncoding;
+            }
             var originalOut = Console.Out;
-
-            // 创建缓存编写器并替换控制台输出（stdout + stderr 都拦截）
-            CachedConsoleWriter.cachedWriter = new CachedConsoleWriter(originalOut);
-            Console.SetOut(CachedConsoleWriter.cachedWriter);
-            Console.SetError(CachedConsoleWriter.cachedWriter);
 
             // 崩溃转储只保留最近若干行（有界，不再无限增长）
             CachedConsoleWriter.cachedWriter = new CachedConsoleWriter(originalOut);
@@ -70,15 +75,9 @@ namespace KartRider
             // --no-kartrules：本次运行不使用客户端词条规则（二分定位用）
             bool noKartRules = args != null && args.Any(a => string.Equals(a, "--no-kartrules", StringComparison.OrdinalIgnoreCase));
 
-            // 初始化自适应编码
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            SetAdaptiveConsoleEncoding();
+            if (!packMode) SetAdaptiveConsoleEncoding();
 
-            // 自更新重启后跳过本轮检查；主窗口成功打开时再清理旧版备份。
-            bool isUpdatedRestart = args.Length > 0 && string.Equals(args[0], "/updated", StringComparison.OrdinalIgnoreCase);
-            bool isDeferredRestart = args.Length > 0 && string.Equals(args[0], "/update-deferred", StringComparison.OrdinalIgnoreCase);
-
-            if (args.Length > 0 && !isUpdatedRestart && !isDeferredRestart)
+            if (packMode)
             {
                 RhoPacker.PackTool(args);
             }
